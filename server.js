@@ -39,6 +39,18 @@ async function init() {
       name TEXT NOT NULL, phone TEXT DEFAULT '', email TEXT DEFAULT '', notes TEXT DEFAULT '',
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS services (
+      id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, duration_minutes INTEGER NOT NULL DEFAULT 30,
+      price NUMERIC(10,2) NOT NULL DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE(user_id,name)
+    );
+    CREATE TABLE IF NOT EXISTS waitlist (
+      id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      client_name TEXT NOT NULL, phone TEXT DEFAULT '', service TEXT NOT NULL,
+      preferred_date DATE, notes TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'waiting',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
     CREATE TABLE IF NOT EXISTS appointments (
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       client_id BIGINT REFERENCES clients(id) ON DELETE SET NULL, client_name TEXT NOT NULL,
@@ -111,5 +123,41 @@ app.patch("/api/appointments/:id/status", auth, async (req,res) => {
   if (!q.rowCount) return res.status(404).json({error:"Appointment not found."});
   res.json({appointment:q.rows[0]});
 });
+
+app.get("/api/services", auth, async (req,res) => {
+  const q=await pool.query("SELECT * FROM services WHERE user_id=$1 ORDER BY name",[req.session.userId]);
+  res.json({services:q.rows});
+});
+app.post("/api/services", auth, async (req,res) => {
+  const {name,duration_minutes,price}=req.body;
+  const duration=Number(duration_minutes||30), amount=Number(price||0);
+  if (!String(name||"").trim() || !Number.isInteger(duration) || duration<5 || duration>600 || !Number.isFinite(amount) || amount<0)
+    return res.status(400).json({error:"Enter a service name, duration (5–600 minutes) and valid price."});
+  try {
+    const q=await pool.query("INSERT INTO services(user_id,name,duration_minutes,price) VALUES($1,$2,$3,$4) RETURNING *",[req.session.userId,name.trim(),duration,amount]);
+    res.status(201).json({service:q.rows[0]});
+  } catch(e) { res.status(e.code==="23505"?409:500).json({error:e.code==="23505"?"That service already exists.":"Could not save service."}); }
+});
+app.delete("/api/services/:id", auth, async (req,res) => {
+  await pool.query("DELETE FROM services WHERE id=$1 AND user_id=$2",[req.params.id,req.session.userId]); res.json({ok:true});
+});
+app.get("/api/waitlist", auth, async (req,res) => {
+  const q=await pool.query("SELECT * FROM waitlist WHERE user_id=$1 ORDER BY created_at DESC",[req.session.userId]);
+  res.json({entries:q.rows});
+});
+app.post("/api/waitlist", auth, async (req,res) => {
+  const {client_name,phone,service,preferred_date,notes}=req.body;
+  if (!String(client_name||"").trim() || !String(service||"").trim()) return res.status(400).json({error:"Client name and requested service are required."});
+  const q=await pool.query("INSERT INTO waitlist(user_id,client_name,phone,service,preferred_date,notes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",[req.session.userId,client_name.trim(),phone||"",service.trim(),preferred_date||null,notes||""]);
+  res.status(201).json({entry:q.rows[0]});
+});
+app.patch("/api/waitlist/:id/status", auth, async (req,res) => {
+  const allowed=["waiting","contacted","booked","closed"];
+  if (!allowed.includes(req.body.status)) return res.status(400).json({error:"Invalid waitlist status."});
+  const q=await pool.query("UPDATE waitlist SET status=$1 WHERE id=$2 AND user_id=$3 RETURNING *",[req.body.status,req.params.id,req.session.userId]);
+  if (!q.rowCount) return res.status(404).json({error:"Waitlist entry not found."});
+  res.json({entry:q.rows[0]});
+});
+
 app.get("*",(req,res)=>res.sendFile(path.join(__dirname,"public","index.html")));
 init().then(()=>app.listen(port,()=>console.log("CLIENTFLOW listening on "+port))).catch(e=>{console.error("Database initialization failed",e);process.exit(1);});

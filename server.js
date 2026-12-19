@@ -124,7 +124,7 @@ app.post("/api/billing/checkout", auth, async (req,res)=>{
     const variants={basic:"68459621581133",pro:"68459624989005",premium:"68459726504269"};
     const variantId=variants[plan];
     if(!variantId)return res.status(400).json({error:"Choose a valid plan."});
-    if(!process.env.SHOPIFY_WEBHOOK_SECRET)return res.status(503).json({error:"Payments are being connected. Checkout will open once payment confirmation is secured."});
+    // Shopify checkout is available immediately; plan activation is handled manually until webhook automation is configured.
     const q=await pool.query("SELECT email FROM users WHERE id=$1",[req.session.userId]);
     if(!q.rowCount)return res.status(401).json({error:"Please sign in again."});
     const token=makeCheckoutToken(req.session.userId,plan,variantId);

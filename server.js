@@ -127,7 +127,7 @@ app.post("/api/billing/checkout", auth, async (req,res)=>{
     const q=await pool.query("SELECT email FROM users WHERE id=$1",[req.session.userId]);
     if(!q.rowCount)return res.status(401).json({error:"Please sign in again."});
     const token=makeCheckoutToken(req.session.userId,plan,variantId);
-    const shop=String(process.env.SHOPIFY_STORE_DOMAIN||"gku0dw-vb.myshopify.com").replace(/^https?:\\/\\//,"").replace(/\\/$/,"");
+    const shop=String(process.env.SHOPIFY_STORE_DOMAIN||"gku0dw-vb.myshopify.com").replace(/^https?:\/\//,"").replace(/\/$/,"");
     const params=new URLSearchParams();
     params.set("checkout[email]",q.rows[0].email);
     params.set("attributes[clientflow_token]",token);

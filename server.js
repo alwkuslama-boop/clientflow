@@ -82,7 +82,7 @@ async function init() {
     CREATE TABLE IF NOT EXISTS users (
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL, studio TEXT NOT NULL DEFAULT 'My Studio',
-      plan TEXT NOT NULL DEFAULT 'basic', created_at TIMESTAMPTZ DEFAULT NOW()
+      plan TEXT NOT NULL DEFAULT 'free', created_at TIMESTAMPTZ DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS shopify_orders (
       order_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -113,6 +113,7 @@ async function init() {
       status TEXT NOT NULL DEFAULT 'booked', notes TEXT DEFAULT '', created_at TIMESTAMPTZ DEFAULT NOW()
     );
   `);
+  await pool.query("ALTER TABLE users ALTER COLUMN plan SET DEFAULT 'free'");
 }
 const auth = (req, res, next) => req.session.userId ? next() : res.status(401).json({ error: "Please sign in." });
 const emailOK = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || ""));
@@ -141,7 +142,7 @@ app.post("/api/auth/register", async (req,res) => {
     const { name, email, password, studio } = req.body;
     if (!name || !emailOK(email) || String(password || "").length < 8) return res.status(400).json({error:"Enter your name, a valid email and a password of at least 8 characters."});
     const hash = await bcrypt.hash(password, 12);
-    const q = await pool.query("INSERT INTO users(name,email,password_hash,studio) VALUES($1,$2,$3,$4) RETURNING id,name,email,studio,plan", [name.trim(), email.toLowerCase().trim(), hash, (studio || "My Studio").trim()]);
+    const q = await pool.query("INSERT INTO users(name,email,password_hash,studio,plan) VALUES($1,$2,$3,$4,'free') RETURNING id,name,email,studio,plan", [name.trim(), email.toLowerCase().trim(), hash, (studio || "My Studio").trim()]);
     req.session.userId = q.rows[0].id;
     res.json({ user: q.rows[0] });
   } catch(e) { res.status(e.code === "23505" ? 409 : 500).json({error:e.code === "23505" ? "This email already has an account." : "Could not create account."}); }

@@ -4,6 +4,7 @@ const PgSession = require("connect-pg-simple")(session);
 const bcrypt = require("bcryptjs");
 const { Pool } = require("pg");
 const path = require("path");
+const crypto = require("crypto");
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -17,6 +18,55 @@ const pool = new Pool({
 });
 
 app.set("trust proxy", 1);
+
+const shopifyVariantPlans = {
+  "68459621581133": { plan: "basic", amount: "9.00" },
+  "68459624989005": { plan: "pro", amount: "19.00" },
+  "68459726504269": { plan: "premium", amount: "49.00" }
+};
+function signValue(value, secret) { return crypto.createHmac("sha256", secret).update(value).digest("base64url"); }
+function safeEqual(a, b) { const aa=Buffer.from(String(a||"")), bb=Buffer.from(String(b||"")); return aa.length===bb.length && crypto.timingSafeEqual(aa,bb); }
+function makeCheckoutToken(userId, plan, variantId) {
+  const secret=process.env.CHECKOUT_SIGNING_SECRET||process.env.SESSION_SECRET;
+  if(!secret||secret==="change-this-before-launch") throw new Error("Billing security is not configured.");
+  const payload=Buffer.from(JSON.stringify({userId:String(userId),plan,variantId,exp:Date.now()+30*60*1000})).toString("base64url");
+  return payload+"."+signValue(payload,secret);
+}
+function readCheckoutToken(token) {
+  const secret=process.env.CHECKOUT_SIGNING_SECRET||process.env.SESSION_SECRET;
+  if(!secret||secret==="change-this-before-launch") return null;
+  const parts=String(token||"").split(".");
+  if(parts.length!==2||!safeEqual(signValue(parts[0],secret),parts[1])) return null;
+  try { const data=JSON.parse(Buffer.from(parts[0],"base64url").toString("utf8")); if(!data.userId||!data.plan||!data.variantId||!data.exp||Date.now()>data.exp)return null; return data; } catch{return null;}
+}
+app.post("/api/webhooks/shopify/orders-paid", express.raw({type:"application/json"}), async (req,res)=>{
+  try {
+    const secret=process.env.SHOPIFY_WEBHOOK_SECRET;
+    if(!secret)return res.status(503).send("Webhook signing secret is not configured.");
+    const received=req.get("X-Shopify-Hmac-Sha256");
+    const expected=crypto.createHmac("sha256",secret).update(req.body).digest("base64");
+    if(!safeEqual(received,expected))return res.status(401).send("Invalid webhook signature.");
+    const order=JSON.parse(req.body.toString("utf8"));
+    if(String(order.financial_status||"").toLowerCase()!=="paid")return res.status(200).send("Ignored unpaid order.");
+    const attrs=Array.isArray(order.note_attributes)?order.note_attributes:[];
+    const attr=attrs.find(x=>x&&x.name==="clientflow_token");
+    const token=readCheckoutToken(attr&&attr.value);
+    if(!token)return res.status(200).send("Ignored order without a valid CLIENTFLOW checkout token.");
+    const items=Array.isArray(order.line_items)?order.line_items:[];
+    const variant=items.map(x=>String(x.variant_id||"")).find(id=>id===token.variantId&&shopifyVariantPlans[id]);
+    const plan=variant&&shopifyVariantPlans[variant];
+    if(!plan||plan.plan!==token.plan)return res.status(200).send("Ignored order with mismatched product.");
+    const client=await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const inserted=await client.query("INSERT INTO shopify_orders(order_id,user_id,plan,amount,currency) VALUES($1,$2,$3,$4,$5) ON CONFLICT(order_id) DO NOTHING RETURNING order_id",[String(order.id),token.userId,plan.plan,String(order.total_price||plan.amount),String(order.currency||"EUR")]);
+      if(inserted.rowCount)await client.query("UPDATE users SET plan=$1 WHERE id=$2",[plan.plan,token.userId]);
+      await client.query("COMMIT");
+      return res.status(200).send(inserted.rowCount?"CLIENTFLOW plan activated.":"Order already processed.");
+    } catch(e){await client.query("ROLLBACK");throw e;} finally{client.release();}
+  } catch(e){console.error("Shopify webhook processing failed",e);return res.status(500).send("Webhook processing failed.");}
+});
+
 app.use(express.json({ limit: "1mb" }));
 app.use(session({
   store: new PgSession({ pool, createTableIfMissing: true }),
@@ -33,6 +83,11 @@ async function init() {
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL, studio TEXT NOT NULL DEFAULT 'My Studio',
       plan TEXT NOT NULL DEFAULT 'basic', created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS shopify_orders (
+      order_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      plan TEXT NOT NULL, amount NUMERIC(10,2) NOT NULL, currency TEXT NOT NULL DEFAULT 'EUR',
+      created_at TIMESTAMPTZ DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS clients (
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -62,6 +117,23 @@ async function init() {
 const auth = (req, res, next) => req.session.userId ? next() : res.status(401).json({ error: "Please sign in." });
 const emailOK = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || ""));
 app.get("/api/health", (req,res) => res.json({ ok: true, app: "CLIENTFLOW" }));
+
+app.post("/api/billing/checkout", auth, async (req,res)=>{
+  try {
+    const plan=String(req.body.plan||"").toLowerCase();
+    const variants={basic:"68459621581133",pro:"68459624989005",premium:"68459726504269"};
+    const variantId=variants[plan];
+    if(!variantId)return res.status(400).json({error:"Choose a valid plan."});
+    const q=await pool.query("SELECT email FROM users WHERE id=$1",[req.session.userId]);
+    if(!q.rowCount)return res.status(401).json({error:"Please sign in again."});
+    const token=makeCheckoutToken(req.session.userId,plan,variantId);
+    const shop=String(process.env.SHOPIFY_STORE_DOMAIN||"gku0dw-vb.myshopify.com").replace(/^https?:\\/\\//,"").replace(/\\/$/,"");
+    const params=new URLSearchParams();
+    params.set("checkout[email]",q.rows[0].email);
+    params.set("attributes[clientflow_token]",token);
+    return res.json({url:"https://"+shop+"/cart/"+variantId+":1?"+params.toString()});
+  } catch(e){return res.status(503).json({error:e.message||"Billing is not configured."});}
+});
 
 app.post("/api/auth/register", async (req,res) => {
   try {

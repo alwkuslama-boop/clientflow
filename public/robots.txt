@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+Disallow: /workspace.html
+Sitemap: https://clientflow-5wmd.onrender.com/sitemap.xml

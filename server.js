@@ -60,7 +60,10 @@ app.post("/api/webhooks/shopify/orders-paid", express.raw({type:"application/jso
     try {
       await client.query("BEGIN");
       const inserted=await client.query("INSERT INTO shopify_orders(order_id,user_id,plan,amount,currency) VALUES($1,$2,$3,$4,$5) ON CONFLICT(order_id) DO NOTHING RETURNING order_id",[String(order.id),token.userId,plan.plan,String(order.total_price||plan.amount),String(order.currency||"EUR")]);
-      if(inserted.rowCount)await client.query("UPDATE users SET plan=$1 WHERE id=$2",[plan.plan,token.userId]);
+      if(inserted.rowCount) {
+        await client.query("UPDATE users SET plan=$1 WHERE id=$2",[plan.plan,token.userId]);
+        await client.query("UPDATE checkout_attempts SET status='paid',order_id=$1,updated_at=NOW() WHERE id=(SELECT id FROM checkout_attempts WHERE user_id=$2 AND plan=$3 AND status='pending' ORDER BY created_at DESC LIMIT 1)",[String(order.id),token.userId,plan.plan]);
+      }
       await client.query("COMMIT");
       return res.status(200).send(inserted.rowCount?"CLIENTFLOW plan activated.":"Order already processed.");
     } catch(e){await client.query("ROLLBACK");throw e;} finally{client.release();}
@@ -93,6 +96,17 @@ async function init() {
       password_hash TEXT NOT NULL, studio TEXT NOT NULL DEFAULT 'My Studio',
       plan TEXT NOT NULL DEFAULT 'free', created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS checkout_attempts (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      plan TEXT NOT NULL,
+      amount NUMERIC(10,2) NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      order_id TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS checkout_attempts_created_at_idx ON checkout_attempts(created_at DESC);
     CREATE TABLE IF NOT EXISTS shopify_orders (
       order_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       plan TEXT NOT NULL, amount NUMERIC(10,2) NOT NULL, currency TEXT NOT NULL DEFAULT 'EUR',
@@ -147,7 +161,14 @@ app.get("/api/admin/analytics", auth, async (req,res) => {
       pool.query("SELECT event_name,COUNT(*)::int AS count FROM site_events WHERE created_at>=NOW()-INTERVAL '30 days' GROUP BY event_name ORDER BY count DESC"),
       pool.query("SELECT event_name,page,details,created_at FROM site_events ORDER BY created_at DESC LIMIT 100")
     ]);
-    res.json({summary:summary.rows,recent:recent.rows});
+    const [totals, orders, attempts, funnel] = await Promise.all([
+      pool.query("SELECT COUNT(*)::int AS registered_users FROM users"),
+      pool.query("SELECT COUNT(*)::int AS paid_orders,COALESCE(SUM(amount),0)::numeric(12,2) AS revenue FROM shopify_orders"),
+      pool.query("SELECT COUNT(*) FILTER (WHERE status='pending')::int AS pending_checkouts,COALESCE(SUM(amount) FILTER (WHERE status='pending'),0)::numeric(12,2) AS pending_value FROM checkout_attempts WHERE created_at>=NOW()-INTERVAL '30 days'"),
+      pool.query("SELECT event_name,COUNT(*)::int AS count FROM site_events WHERE created_at>=NOW()-INTERVAL '30 days' GROUP BY event_name")
+    ]);
+    const latest=await pool.query("SELECT o.order_id,o.plan,o.amount,o.currency,o.created_at,u.name,u.email FROM shopify_orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 50");
+    res.json({summary:summary.rows,recent:recent.rows,totals:totals.rows[0],orders:orders.rows[0],attempts:attempts.rows[0],funnel:funnel.rows,latest:latest.rows});
   } catch(e){console.error("Analytics report failed",e);res.status(503).json({error:"Analytics is unavailable."});}
 });
 
@@ -161,6 +182,7 @@ app.post("/api/billing/checkout", auth, async (req,res)=>{
     const q=await pool.query("SELECT email FROM users WHERE id=$1",[req.session.userId]);
     if(!q.rowCount)return res.status(401).json({error:"Please sign in again."});
     const token=makeCheckoutToken(req.session.userId,plan,variantId);
+    await pool.query("INSERT INTO checkout_attempts(user_id,plan,amount) VALUES($1,$2,$3)",[req.session.userId,plan,shopifyVariantPlans[variantId].amount]);
     const shop=String(process.env.SHOPIFY_STORE_DOMAIN||"gku0dw-vb.myshopify.com").replace(/^https?:\/\//,"").replace(/\/$/,"");
     const params=new URLSearchParams();
     params.set("checkout[email]",q.rows[0].email);

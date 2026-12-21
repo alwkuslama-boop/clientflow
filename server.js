@@ -79,6 +79,15 @@ app.use(express.static(path.join(__dirname, "public")));
 
 async function init() {
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS site_events (
+      id BIGSERIAL PRIMARY KEY,
+      event_name TEXT NOT NULL,
+      page TEXT NOT NULL DEFAULT '/',
+      details JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS site_events_created_at_idx ON site_events(created_at DESC);
+    CREATE INDEX IF NOT EXISTS site_events_name_idx ON site_events(event_name, created_at DESC);
     CREATE TABLE IF NOT EXISTS users (
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL, studio TEXT NOT NULL DEFAULT 'My Studio',
@@ -118,6 +127,29 @@ async function init() {
 const auth = (req, res, next) => req.session.userId ? next() : res.status(401).json({ error: "Please sign in." });
 const emailOK = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || ""));
 app.get("/api/health", (req,res) => res.json({ ok: true, app: "CLIENTFLOW" }));
+const allowedTrackingEvents = new Set(["page_view","signup_start","signup_success","signup_failed","login_start","login_success","login_failed","pricing_view","checkout_click","checkout_redirect","checkout_error"]);
+app.post("/api/track", async (req,res) => {
+  try {
+    const event=String(req.body.event||"");
+    if(!allowedTrackingEvents.has(event))return res.status(400).json({error:"Invalid event."});
+    const page=String(req.body.page||"/").slice(0,200);
+    const details={};
+    if(["basic","pro","premium"].includes(String(req.body.plan||"")))details.plan=String(req.body.plan);
+    await pool.query("INSERT INTO site_events(event_name,page,details) VALUES($1,$2,$3::jsonb)",[event,page,JSON.stringify(details)]);
+    res.status(202).json({ok:true});
+  } catch(e){console.error("Analytics event could not be saved",e);res.status(503).json({error:"Tracking is temporarily unavailable."});}
+});
+app.get("/api/admin/analytics", auth, async (req,res) => {
+  try {
+    const owner=await pool.query("SELECT email FROM users WHERE id=$1",[req.session.userId]);
+    if(!owner.rowCount||owner.rows[0].email.toLowerCase()!=="alwkuslama@gmail.com")return res.status(403).json({error:"Not authorized."});
+    const [summary,recent]=await Promise.all([
+      pool.query("SELECT event_name,COUNT(*)::int AS count FROM site_events WHERE created_at>=NOW()-INTERVAL '30 days' GROUP BY event_name ORDER BY count DESC"),
+      pool.query("SELECT event_name,page,details,created_at FROM site_events ORDER BY created_at DESC LIMIT 100")
+    ]);
+    res.json({summary:summary.rows,recent:recent.rows});
+  } catch(e){console.error("Analytics report failed",e);res.status(503).json({error:"Analytics is unavailable."});}
+});
 
 app.post("/api/billing/checkout", auth, async (req,res)=>{
   try {

@@ -143,6 +143,7 @@ async function init() {
   await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS users_public_slug_idx ON users(public_slug)");
 }
 const auth = (req, res, next) => req.session.userId ? next() : res.status(401).json({ error: "Please sign in." });
+const managerOnly = (req,res,next) => ["owner","manager"].includes(req.session.role||"owner") ? next() : res.status(403).json({error:"Your team role does not have access to this area."});
 const emailOK = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || ""));
 app.get("/api/health", (req,res) => res.json({ ok: true, app: "CLIENTFLOW" }));
 const allowedTrackingEvents = new Set(["page_view","signup_start","signup_success","signup_failed","login_start","login_success","login_failed","pricing_view","checkout_click","checkout_redirect","checkout_error"]);
@@ -267,11 +268,11 @@ app.patch("/api/appointments/:id/status", auth, async (req,res) => {
   res.json({appointment:q.rows[0]});
 });
 
-app.get("/api/services", auth, async (req,res) => {
+app.get("/api/services", auth, managerOnly, async (req,res) => {
   const q=await pool.query("SELECT * FROM services WHERE user_id=$1 ORDER BY name",[req.session.userId]);
   res.json({services:q.rows});
 });
-app.post("/api/services", auth, async (req,res) => {
+app.post("/api/services", auth, managerOnly, async (req,res) => {
   const {name,duration_minutes,price}=req.body;
   const duration=Number(duration_minutes||30), amount=Number(price||0);
   if (!String(name||"").trim() || !Number.isInteger(duration) || duration<5 || duration>600 || !Number.isFinite(amount) || amount<0)
@@ -281,20 +282,20 @@ app.post("/api/services", auth, async (req,res) => {
     res.status(201).json({service:q.rows[0]});
   } catch(e) { res.status(e.code==="23505"?409:500).json({error:e.code==="23505"?"That service already exists.":"Could not save service."}); }
 });
-app.delete("/api/services/:id", auth, async (req,res) => {
+app.delete("/api/services/:id", auth, managerOnly, async (req,res) => {
   await pool.query("DELETE FROM services WHERE id=$1 AND user_id=$2",[req.params.id,req.session.userId]); res.json({ok:true});
 });
-app.get("/api/waitlist", auth, async (req,res) => {
+app.get("/api/waitlist", auth, managerOnly, async (req,res) => {
   const q=await pool.query("SELECT * FROM waitlist WHERE user_id=$1 ORDER BY created_at DESC",[req.session.userId]);
   res.json({entries:q.rows});
 });
-app.post("/api/waitlist", auth, async (req,res) => {
+app.post("/api/waitlist", auth, managerOnly, async (req,res) => {
   const {client_name,phone,service,preferred_date,notes}=req.body;
   if (!String(client_name||"").trim() || !String(service||"").trim()) return res.status(400).json({error:"Client name and requested service are required."});
   const q=await pool.query("INSERT INTO waitlist(user_id,client_name,phone,service,preferred_date,notes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",[req.session.userId,client_name.trim(),phone||"",service.trim(),preferred_date||null,notes||""]);
   res.status(201).json({entry:q.rows[0]});
 });
-app.patch("/api/waitlist/:id/status", auth, async (req,res) => {
+app.patch("/api/waitlist/:id/status", auth, managerOnly, async (req,res) => {
   const allowed=["waiting","contacted","booked","closed"];
   if (!allowed.includes(req.body.status)) return res.status(400).json({error:"Invalid waitlist status."});
   const q=await pool.query("UPDATE waitlist SET status=$1 WHERE id=$2 AND user_id=$3 RETURNING *",[req.body.status,req.params.id,req.session.userId]);

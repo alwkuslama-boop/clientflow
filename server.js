@@ -177,6 +177,7 @@ app.get("/api/admin/analytics", auth, async (req,res) => {
 });
 
 app.post("/api/billing/checkout", auth, async (req,res)=>{
+  if((req.session.role||"owner")!=="owner")return res.status(403).json({error:"Only the studio owner can manage billing."});
   try {
     const plan=String(req.body.plan||"").toLowerCase();
     const variants={basic:"68459621581133",pro:"68459624989005",premium:"68459726504269"};
@@ -201,8 +202,10 @@ app.post("/api/auth/register", async (req,res) => {
     if (!name || !emailOK(email) || String(password || "").length < 8) return res.status(400).json({error:"Enter your name, a valid email and a password of at least 8 characters."});
     const hash = await bcrypt.hash(password, 12);
     const q = await pool.query("INSERT INTO users(name,email,password_hash,studio,plan) VALUES($1,$2,$3,$4,'free') RETURNING id,name,email,studio,plan", [name.trim(), email.toLowerCase().trim(), hash, (studio || "My Studio").trim()]);
-    req.session.userId = q.rows[0].id;
-    res.json({ user: q.rows[0] });
+    await pool.query("UPDATE users SET public_slug=trim(both '-' from regexp_replace(lower(coalesce(studio,'studio')),'[^a-z0-9]+','-','g'))||'-'||id WHERE id=$1",[q.rows[0].id]);
+    const profile=await pool.query("SELECT id,name,email,studio,plan,public_slug FROM users WHERE id=$1",[q.rows[0].id]);
+    req.session.userId=q.rows[0].id;req.session.role="owner";
+    res.json({user:{...profile.rows[0],role:"owner"}});
   } catch(e) { res.status(e.code === "23505" ? 409 : 500).json({error:e.code === "23505" ? "This email already has an account." : "Could not create account."}); }
 });
 app.post("/api/auth/login", async (req,res) => {

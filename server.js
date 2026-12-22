@@ -94,8 +94,9 @@ async function init() {
     CREATE TABLE IF NOT EXISTS users (
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL, studio TEXT NOT NULL DEFAULT 'My Studio',
-      plan TEXT NOT NULL DEFAULT 'free', created_at TIMESTAMPTZ DEFAULT NOW()
+      plan TEXT NOT NULL DEFAULT 'free', public_slug TEXT, created_at TIMESTAMPTZ DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS studio_staff (id BIGSERIAL PRIMARY KEY,owner_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,role TEXT NOT NULL CHECK (role IN ('manager','staff')),active BOOLEAN NOT NULL DEFAULT TRUE,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     CREATE TABLE IF NOT EXISTS checkout_attempts (
       id BIGSERIAL PRIMARY KEY,
       user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -137,6 +138,9 @@ async function init() {
     );
   `);
   await pool.query("ALTER TABLE users ALTER COLUMN plan SET DEFAULT 'free'");
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS public_slug TEXT");
+  await pool.query("UPDATE users SET public_slug=trim(both '-' from regexp_replace(lower(coalesce(studio,'studio')),'[^a-z0-9]+','-','g'))||'-'||id WHERE public_slug IS NULL OR public_slug=''");
+  await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS users_public_slug_idx ON users(public_slug)");
 }
 const auth = (req, res, next) => req.session.userId ? next() : res.status(401).json({ error: "Please sign in." });
 const emailOK = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || ""));
@@ -202,18 +206,24 @@ app.post("/api/auth/register", async (req,res) => {
   } catch(e) { res.status(e.code === "23505" ? 409 : 500).json({error:e.code === "23505" ? "This email already has an account." : "Could not create account."}); }
 });
 app.post("/api/auth/login", async (req,res) => {
-  const q = await pool.query("SELECT * FROM users WHERE email=$1", [String(req.body.email || "").toLowerCase().trim()]);
-  if (!q.rowCount || !(await bcrypt.compare(String(req.body.password || ""), q.rows[0].password_hash))) return res.status(401).json({error:"Email or password is incorrect."});
-  req.session.userId = q.rows[0].id;
-  const {id,name,email,studio,plan} = q.rows[0]; res.json({user:{id,name,email,studio,plan}});
+  const email=String(req.body.email||"").toLowerCase().trim(),password=String(req.body.password||"");
+  const q=await pool.query("SELECT * FROM users WHERE email=$1",[email]);
+  if(q.rowCount&&await bcrypt.compare(password,q.rows[0].password_hash)){req.session.userId=q.rows[0].id;req.session.role="owner";req.session.staffName=null;req.session.staffEmail=null;const u=q.rows[0];return res.json({user:{id:u.id,name:u.name,email:u.email,studio:u.studio,plan:u.plan,public_slug:u.public_slug,role:"owner"}});}
+  const staff=await pool.query("SELECT * FROM studio_staff WHERE lower(email)=$1 AND active=TRUE",[email]);
+  if(!staff.rowCount||!(await bcrypt.compare(password,staff.rows[0].password_hash)))return res.status(401).json({error:"Email or password is incorrect."});
+  const m=staff.rows[0],o=await pool.query("SELECT id,studio,plan,public_slug FROM users WHERE id=$1",[m.owner_user_id]);if(!o.rowCount)return res.status(401).json({error:"The studio account is unavailable."});
+  req.session.userId=m.owner_user_id;req.session.role=m.role;req.session.staffName=m.name;req.session.staffEmail=m.email;return res.json({user:{id:m.id,name:m.name,email:m.email,studio:o.rows[0].studio,plan:o.rows[0].plan,public_slug:o.rows[0].public_slug,role:m.role}});
 });
 app.post("/api/auth/logout", (req,res) => req.session.destroy(() => res.json({ok:true})));
-app.get("/api/auth/me", auth, async (req,res) => {
-  const q = await pool.query("SELECT id,name,email,studio,plan FROM users WHERE id=$1",[req.session.userId]);
-  if (!q.rowCount) return res.status(401).json({error:"Session expired."});
-  res.json({user:q.rows[0]});
-});
+app.get("/api/auth/me",auth,async(req,res)=>{const q=await pool.query("SELECT id,name,email,studio,plan,public_slug FROM users WHERE id=$1",[req.session.userId]);if(!q.rowCount)return res.status(401).json({error:"Session expired."});const u=q.rows[0];res.json({user:{...u,name:req.session.staffName||u.name,email:req.session.staffEmail||u.email,role:req.session.role||"owner"}});});
+app.get("/api/team",auth,async(req,res)=>{if((req.session.role||"owner")!=="owner")return res.status(403).json({error:"Only the studio owner can manage team access."});const q=await pool.query("SELECT id,name,email,role,active,created_at FROM studio_staff WHERE owner_user_id=$1 ORDER BY created_at DESC",[req.session.userId]);res.json({members:q.rows});});
+app.post("/api/team",auth,async(req,res)=>{if((req.session.role||"owner")!=="owner")return res.status(403).json({error:"Only the studio owner can add team members."});const name=String(req.body.name||"").trim(),email=String(req.body.email||"").toLowerCase().trim(),password=String(req.body.password||""),role=String(req.body.role||"staff");if(!name||!emailOK(email)||password.length<10||!['manager','staff'].includes(role))return res.status(400).json({error:"Enter a name, valid email, password (at least 10 characters) and role."});try{const hash=await bcrypt.hash(password,12),q=await pool.query("INSERT INTO studio_staff(owner_user_id,name,email,password_hash,role) VALUES($1,$2,$3,$4,$5) RETURNING id,name,email,role,active,created_at",[req.session.userId,name,email,hash,role]);res.status(201).json({member:q.rows[0]});}catch(e){res.status(e.code==="23505"?409:500).json({error:e.code==="23505"?"This email is already used by a CLIENTFLOW account.":"Could not add team member."});}});
+app.patch("/api/team/:id",auth,async(req,res)=>{if((req.session.role||"owner")!=="owner")return res.status(403).json({error:"Only the studio owner can manage team access."});const q=await pool.query("UPDATE studio_staff SET active=$1 WHERE id=$2 AND owner_user_id=$3 RETURNING id,name,email,role,active",[!!req.body.active,req.params.id,req.session.userId]);if(!q.rowCount)return res.status(404).json({error:"Team member not found."});res.json({member:q.rows[0]});});
+app.delete("/api/team/:id",auth,async(req,res)=>{if((req.session.role||"owner")!=="owner")return res.status(403).json({error:"Only the studio owner can manage team access."});await pool.query("DELETE FROM studio_staff WHERE id=$1 AND owner_user_id=$2",[req.params.id,req.session.userId]);res.json({ok:true});});
 
+app.get("/book/:slug",(req,res)=>res.sendFile(path.join(__dirname,"public","book.html")));
+app.get("/api/public/studios/:slug",async(req,res)=>{const q=await pool.query("SELECT id,studio,public_slug FROM users WHERE public_slug=$1",[String(req.params.slug||"")]);if(!q.rowCount)return res.status(404).json({error:"Studio not found."});const sv=await pool.query("SELECT id,name,duration_minutes,price FROM services WHERE user_id=$1 ORDER BY name",[q.rows[0].id]);res.json({studio:q.rows[0].studio,slug:q.rows[0].public_slug,services:sv.rows});});
+app.post("/api/public/studios/:slug/book",async(req,res)=>{const q=await pool.query("SELECT id FROM users WHERE public_slug=$1",[String(req.params.slug||"")]);if(!q.rowCount)return res.status(404).json({error:"Studio not found."});const name=String(req.body.name||"").trim(),phone=String(req.body.phone||"").trim(),email=String(req.body.email||"").trim(),sid=Number(req.body.service_id),starts=String(req.body.starts_at||"");if(!name||!phone||!emailOK(email)||!Number.isInteger(sid)||!Number.isFinite(Date.parse(starts))||Date.parse(starts)<Date.now())return res.status(400).json({error:"Enter your name, phone, valid email, service and a future date/time."});const sv=await pool.query("SELECT name,price FROM services WHERE id=$1 AND user_id=$2",[sid,q.rows[0].id]);if(!sv.rowCount)return res.status(400).json({error:"Please choose a valid service."});const conflict=await pool.query("SELECT id FROM appointments WHERE user_id=$1 AND starts_at=$2 AND status IN ('booked','requested')",[q.rows[0].id,starts]);if(conflict.rowCount)return res.status(409).json({error:"That time has already been requested. Choose another."});const result=await pool.query("INSERT INTO appointments(user_id,client_name,service,starts_at,price,notes,status) VALUES($1,$2,$3,$4,$5,$6,'requested') RETURNING id",[q.rows[0].id,name,sv.rows[0].name,starts,sv.rows[0].price,`Public booking request · ${phone} · ${email}`]);res.status(201).json({ok:true,request_id:result.rows[0].id,message:"Your request was sent. The studio must confirm the appointment."});});
 app.get("/api/dashboard", auth, async (req,res) => {
   const uid=req.session.userId;
   const [clients, today, upcoming, revenue] = await Promise.all([
@@ -224,6 +234,7 @@ app.get("/api/dashboard", auth, async (req,res) => {
   ]);
   res.json({clients:clients.rows[0].count,today:today.rows[0].count,upcoming:upcoming.rows[0].count,revenue:Number(revenue.rows[0].total)});
 });
+app.get("/api/clients/:id/history",auth,async(req,res)=>{const c=await pool.query("SELECT id,name,phone,email,notes,created_at FROM clients WHERE id=$1 AND user_id=$2",[req.params.id,req.session.userId]);if(!c.rowCount)return res.status(404).json({error:"Client not found."});const a=await pool.query("SELECT id,service,starts_at,price,status,notes FROM appointments WHERE user_id=$1 AND (client_id=$2 OR lower(client_name)=lower($3)) ORDER BY starts_at DESC LIMIT 200",[req.session.userId,req.params.id,c.rows[0].name]);res.json({client:c.rows[0],appointments:a.rows});});
 app.get("/api/clients", auth, async (req,res) => {
   const q=await pool.query("SELECT * FROM clients WHERE user_id=$1 ORDER BY created_at DESC",[req.session.userId]); res.json({clients:q.rows});
 });
@@ -242,10 +253,11 @@ app.post("/api/appointments", auth, async (req,res) => {
   const {client_name,service,starts_at,price,notes}=req.body;
   if (!client_name || !service || !starts_at || Number.isNaN(Date.parse(starts_at))) return res.status(400).json({error:"Client, service and a valid date/time are required."});
   const amount=Number(price||0); if (!Number.isFinite(amount)||amount<0) return res.status(400).json({error:"Enter a valid price."});
-  const q=await pool.query("INSERT INTO appointments(user_id,client_name,service,starts_at,price,notes) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",[req.session.userId,client_name,service,starts_at,amount,notes||""]); res.status(201).json({appointment:q.rows[0]});
+  const client=await pool.query("SELECT id FROM clients WHERE user_id=$1 AND lower(name)=lower($2) ORDER BY created_at DESC LIMIT 1",[req.session.userId,client_name]);
+  const q=await pool.query("INSERT INTO appointments(user_id,client_id,client_name,service,starts_at,price,notes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *",[req.session.userId,client.rows[0]?.id||null,client_name,service,starts_at,amount,notes||""]);res.status(201).json({appointment:q.rows[0]});
 });
 app.patch("/api/appointments/:id/status", auth, async (req,res) => {
-  const allowed=["booked","completed","cancelled"];
+  const allowed=["requested","booked","completed","cancelled"];
   if (!allowed.includes(req.body.status)) return res.status(400).json({error:"Invalid status."});
   const q=await pool.query("UPDATE appointments SET status=$1 WHERE id=$2 AND user_id=$3 RETURNING *",[req.body.status,req.params.id,req.session.userId]);
   if (!q.rowCount) return res.status(404).json({error:"Appointment not found."});
